@@ -95,7 +95,7 @@ jobs:
               jq -r '.[] | "\(.RuleID)  \(.File):\(.StartLine)  commit \(.Commit[0:7])"' "$RUNNER_TEMP/gitleaks.json"
               echo '```'
             fi
-          } >> "$GITHUB_STEP_SUMMARY"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
           if [ "$new" -gt 0 ]; then
             echo "::error::Gitleaks found $new possible secret(s) in the new commits."
             exit 1
