@@ -1,0 +1,102 @@
+# Security scanning. Added by Claude Code.
+name: Security scan
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 1 * * *" # every day 08:17 WIB (UTC+7)
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-scan-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  codeql:
+    name: CodeQL (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: actions
+            build-mode: none
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+          queries: security-extended
+      - uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          category: "/language:${{ matrix.language }}"
+
+  gitleaks:
+    name: Secret scan (Gitleaks)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install Gitleaks 8.30.1
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/gitleaks.tgz" \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $RUNNER_TEMP/gitleaks.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/gitleaks.tgz" -C "$RUNNER_TEMP" gitleaks
+      - name: Scan for leaked secrets
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          # Always scan the full history and list every finding in the job summary.
+          # Pull requests and pushes fail only on secrets in their own new commits;
+          # scheduled and manual runs fail on any finding.
+          set +e
+          "$RUNNER_TEMP/gitleaks" git . --redact --no-banner --exit-code 1 \
+            --report-format json --report-path "$RUNNER_TEMP/gitleaks.json"
+          rc=$?
+          set -e
+          if [ "$rc" -gt 1 ]; then exit "$rc"; fi
+          total=$(jq 'length' "$RUNNER_TEMP/gitleaks.json")
+          range=""
+          if [ "$EVENT" = "pull_request" ]; then
+            range="$PR_BASE..HEAD"
+          elif [ "$EVENT" = "push" ] && [ -n "$PUSH_BEFORE" ] && git cat-file -e "$PUSH_BEFORE^{commit}" 2>/dev/null; then
+            range="$PUSH_BEFORE..HEAD"
+          fi
+          if [ -n "$range" ]; then
+            git rev-list "$range" > "$RUNNER_TEMP/new-commits.txt"
+            new=$(jq --rawfile c "$RUNNER_TEMP/new-commits.txt" '[.[] | select(.Commit as $x | ($c | split("\n") | index($x)))] | length' "$RUNNER_TEMP/gitleaks.json")
+          else
+            new=$total
+          fi
+          {
+            echo "### Gitleaks: $total possible secret(s) in history, $new in the commits this run checks"
+            if [ "$total" -gt 0 ]; then
+              echo "Values are redacted. Rotate any real secret, then remove it from the code."
+              echo '```'
+              jq -r '.[] | "\(.RuleID)  \(.File):\(.StartLine)  commit \(.Commit[0:7])"' "$RUNNER_TEMP/gitleaks.json"
+              echo '```'
+            fi
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$new" -gt 0 ]; then
+            echo "::error::Gitleaks found $new possible secret(s) in the new commits."
+            exit 1
+          fi
