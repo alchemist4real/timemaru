@@ -8,6 +8,10 @@ updates:
       time: "08:00"
       timezone: "Asia/Jakarta"
     open-pull-requests-limit: 5
+    # Wait a few days after a release before proposing it (supply-chain safety).
+    # Security updates are not delayed by this.
+    cooldown:
+      default-days: 3
     groups:
       github_actions-minor-and-patch:
         update-types: ["minor", "patch"]
